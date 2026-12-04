@@ -1,8 +1,8 @@
 # ##################################################################################################
 #
-#          lyngspice v0.2.1 - A simple single-module wrapper for ngspice
+#          lyngspice v0.3 - A simple single-module wrapper for ngspice
 #
-# Copyright (c) 2018 Ernesto Pérez Serna
+# Copyright (c) 2017-2026 Ernesto Pérez Serna
 # 
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
