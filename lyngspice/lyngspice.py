@@ -64,23 +64,29 @@ Results are returned as simple dictionaries. See the examples for extra tips.
 
 import os
 import platform
+import time
 import warnings
+from collections import deque
 import numpy as np
-from queue import Queue
 from ctypes import c_char_p, c_void_p, c_int, c_short, c_double, c_bool, Structure
 from ctypes import cast, pointer, POINTER, CFUNCTYPE, py_object, util
+from ctypes import cdll as dll
 try:
-    from ctypes import windll as dll
     from _ctypes import FreeLibrary as dlclose
 except ImportError:
-    from ctypes import cdll as dll
-    from _ctypes import dlclose
+    try:
+        from _ctypes import dlclose
+    except ImportError:
+        dlclose = None
 
 _LIB_PATHS = {
     'Linux'   :   ['libngspice.so', '/usr/local/lib/libngspice.so'],
     'Windows' :   ['C:\\Program Files\\Spice\\bin_dll\\ngspice.dll',
                    'C:\\Program Files\\Spice64\\bin_dll\\ngspice.dll',
                    'ngspice.dll'],
+    'Darwin'  :   ['libngspice.dylib',
+                   '/opt/homebrew/lib/libngspice.dylib',
+                   '/usr/local/lib/libngspice.dylib'],
     'FreeBSD' :   ['/usr/local/lib/libngspice.so']
     }
 
@@ -191,38 +197,45 @@ _BGThreadRunningType = CFUNCTYPE(c_int, c_bool, c_int, py_object)
 _GetSRCDataType = CFUNCTYPE(c_int, POINTER(c_double), c_double, c_char_p, c_int, py_object)
 
 class Dataset(dict):
-    def __init__(self, *args, **kwargs):
-        super().__init__(*args, **kwargs)
-        self.__dict__.update(self)
-    def __setitem__(self, key, item):
-        super().__setitem__(key, item)
-        setattr(self, key, self[key])
+    def __getattr__(self, key):
+        try:
+            return self[key]
+        except KeyError as exc:
+            raise AttributeError(key) from exc
 
 # ########################################### NGSPICE INTERFACE ############################################### #
 
 class NgSpice:
+    _active_instances = 0
 
     def __init__(self, output=None, lib_path=None):
         self._ng_out = output
         self._external_sources = {}
         self._thread_callback = lambda is_running, lib_id: 0
-        self._msg_queue = Queue()
+        self._msg_queue = deque(maxlen=10000)
+        self._lib_id = c_int(0)
+        self._bg_active = False
         self._shared = None
         self._dll_dir = None
 
         self.running_os = platform.system()
-
-        try:
-            self.__lib_loader = {
-                'Windows' : dll.LoadLibrary,
-                'Linux'   : dll.LoadLibrary,
-                'FreeBSD' : dll.LoadLibrary}[self.running_os]
-        except KeyError as exc:
-            raise OSError(f"Unknown operating system: {self.running_os}") from exc
+        self.__lib_loader = dll.LoadLibrary
 
         self.lib_path = self._resolve_lib_path(lib_path)
 
+        if NgSpice._active_instances > 0:
+            warnings.warn(
+                "Another NgSpice instance is already active in this process; "
+                "ngspice shares global state across instances.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+
         self.__attach()
+
+    def _require_attached(self):
+        if self._shared is None:
+            raise RuntimeError("NgSpice instance is closed")
 
     def _resolve_lib_path(self, lib_path=None):
         """Resolve the ngspice shared library path from argument, env var, system search, or defaults."""
@@ -241,29 +254,34 @@ class NgSpice:
         if found:
             return found
 
-        for candidate in _LIB_PATHS[self.running_os]:
+        candidates = _LIB_PATHS.get(self.running_os, [])
+        for candidate in candidates:
             if os.path.isfile(candidate):
                 return candidate
 
         raise FileNotFoundError(
             "No ngspice shared library found. Pass lib_path=..., set NGSPICE_LIB, "
-            f"add it to PATH/LD_LIBRARY_PATH, or place it in: {_LIB_PATHS[self.running_os]}"
+            f"add it to PATH/LD_LIBRARY_PATH, or place it in: {candidates}"
         )
 
     def command(self, command):
+        self._require_attached()
         self._msg_queue_flush()
         return self._shared.ngSpice_Command(command.encode(_encoding))
+
+    def is_running(self):
+        self._require_attached()
+        return bool(self._shared.ngSpice_running())
 
     def version(self):
         self.command('version -f')
         ngspice, cider, xspice, openmp = [False]*4
 
-        while self._msg_queue.qsize():
-            s = self._msg_queue.get()
+        for s in self._drain_messages():
             if 'ngspice-' in s:
-                ngspice = s.split('-')[1].split(':')[0].strip() # stdout ** ngspice-27 : ....
+                ngspice = s.split('ngspice-', 1)[1].split(':')[0].strip() # stdout ** ngspice-27 : ....
             elif 'CIDER' in s:
-                cider = s.split('CIDER')[1].split('(')[0].strip()
+                cider = s.split('CIDER', 1)[1].split('(')[0].strip()
             elif 'XSPICE' in s:
                 xspice = ('extensions included' in s)
             elif 'OpenMP' in s:
@@ -276,27 +294,36 @@ class NgSpice:
             'OpenMP' : openmp
         }
 
+    def _drain_messages(self):
+        msgs = []
+        while True:
+            try:
+                msgs.append(self._msg_queue.popleft())
+            except IndexError:
+                break
+        return msgs
+
     def _msg_queue_flush(self):
-        while self._msg_queue.qsize():
-            self._msg_queue.get()
+        self._msg_queue.clear()
 
 
     def load_netlist(self, netlist):
+        self._require_attached()
 
         # Load circuit as a file
         if isinstance(netlist, (str, os.PathLike)):
-            return self.command(f'source {os.fspath(netlist)}')
+            return self.command(f"source '{os.fspath(netlist)}'")
 
         # Load circuit as an array (list) of strings
         else:
             c_netlist = (c_char_p*(len(netlist)+1))()
             for i, line in enumerate(netlist):
-                c_netlist[i] = c_char_p(line.encode(_encoding) + os.linesep.encode(_encoding))
-            c_netlist[-1] = c_char_p(None)
+                c_netlist[i] = line.rstrip('\r\n').encode(_encoding)
+            c_netlist[-1] = None
             return self._shared.ngSpice_Circ(c_netlist)
 
     def add_external_source(self, name, fun):
-        self._external_sources[name] = fun
+        self._external_sources[name.lower()] = fun
 
     def set_thread_callback(self, fun):
         self._thread_callback = fun
@@ -307,17 +334,21 @@ class NgSpice:
         self.__attach()
 
     def bg_halt(self):
-        self.command('bg_halt')
+        return self.command('bg_halt')
 
     def bg_resume(self):
-        self.command('bg_resume')
+        self._bg_active = True
+        rc = self.command('bg_resume')
+        if rc:
+            self._bg_active = False
+        return rc
 
     def bg_run(self, netlist=None):
         return self.__run(netlist=netlist, background=True)
 
     def run(self, netlist=None):
         if self.__run(netlist=netlist, background=False):
-            return {}, {}
+            return Dataset(), Dataset()
         else:
             return self.get_data()
 
@@ -328,30 +359,40 @@ class NgSpice:
                 warnings.warn('Error loading netlist. NgSpice.run() aborted', RuntimeWarning, stacklevel=3)
                 return 1
 
+        if background:
+            self._bg_active = True
         if self.command(command):
+            if background:
+                self._bg_active = False
             warnings.warn(f"Error simulating netlist. NgSpice.command('{command}') returned 1", RuntimeWarning, stacklevel=3)
             return 1
+        return 0
 
 
     def get_data(self):
+        self._require_attached()
         plots = self._shared.ngSpice_AllPlots()
+
+        data = Dataset()
+        units = Dataset()
+        if not plots:
+            return data, units
 
         i = 0
         plot_names = []
         while plots[i] is not None:
             plot_names.append(plots[i])
-            i+= 1
+            i += 1
 
-        data = Dataset({})
-        units = Dataset({})
         for plot_name in plot_names:
-
             all_vectors = self._shared.ngSpice_AllVecs(plot_name)
-            i = 0
-            s_plot_name = plot_name.decode(_encoding)
+            s_plot_name = plot_name.decode(_encoding, errors='replace')
             data[s_plot_name] = {}
             units[s_plot_name] = {}
+            if not all_vectors:
+                continue
 
+            i = 0
             while all_vectors[i] is not None:
                 vec_ptr = self._shared.ngGet_Vec_Info(plot_name + b'.' + all_vectors[i])
                 # In mixed-mode (analog + XSPICE/event-driven) simulations, ngSpice_AllVecs can
@@ -362,17 +403,27 @@ class NgSpice:
                     continue
 
                 vec = vec_ptr.contents
-                vec_name = vec.v_name.decode(_encoding)
+                vec_name = vec.v_name.decode(_encoding, errors='replace')
+
+                if vec.v_length < 0:
+                    i += 1
+                    continue
 
                 if self.is_real(vec.v_flags) and vec.v_realdata:
-                    z = np.ctypeslib.as_array(vec.v_realdata, (vec.v_length,)).copy()
-                elif self.is_complex(vec.v_flags) and vec.v_compdata:
-                    x_jy = np.ctypeslib.as_array(cast(vec.v_compdata, POINTER(c_double)), (2*vec.v_length,)).copy()
-                    z = np.array(x_jy[0::2], dtype=np.complex128)
-                    if vec_name != 'frequency':
-                        z.imag = x_jy[1::2]
+                    if vec.v_length == 0:
+                        z = np.array([], dtype=np.float64)
                     else:
-                        z = z.real
+                        z = np.ctypeslib.as_array(vec.v_realdata, (vec.v_length,)).copy()
+                elif self.is_complex(vec.v_flags) and vec.v_compdata:
+                    if vec.v_length == 0:
+                        z = np.array([], dtype=np.float64 if vec_name == 'frequency' else np.complex128)
+                    else:
+                        x_jy = np.ctypeslib.as_array(cast(vec.v_compdata, POINTER(c_double)), (2*vec.v_length,)).copy()
+                        z = np.array(x_jy[0::2], dtype=np.complex128)
+                        if vec_name != 'frequency':
+                            z.imag = x_jy[1::2]
+                        else:
+                            z = z.real
                 else:
                     # Skip non-analog vectors (e.g., XSPICE event-driven nodes) with no real/complex data
                     i += 1
@@ -394,6 +445,7 @@ class NgSpice:
             if hasattr(os, 'add_dll_directory'):
                 self._dll_dir = os.add_dll_directory(os.path.dirname(lib_path))
         self._shared = self.__lib_loader(lib_path)
+        NgSpice._active_instances += 1
 
         self._shared.ngSpice_Init.argtypes = [
             _SendCharType,
@@ -411,7 +463,7 @@ class NgSpice:
             _GetSRCDataType,
             c_void_p,
             POINTER(c_int),
-            c_void_p,
+            py_object,
         ]
         self._shared.ngSpice_Init_Sync.restype = c_int
 
@@ -430,6 +482,9 @@ class NgSpice:
         self._shared.ngGet_Vec_Info.argtypes = [c_char_p]
         self._shared.ngGet_Vec_Info.restype = POINTER(pvector_info)
 
+        self._shared.ngSpice_running.argtypes = []
+        self._shared.ngSpice_running.restype = c_bool
+
         self._shared.ngSpice_Init(self._SendChar,
                                   self._SendStat,
                                   self._ControlledExit,
@@ -437,7 +492,7 @@ class NgSpice:
                                   self._SendInitData,
                                   self._BGThreadRunning,
                                   self)
-        self._shared.ngSpice_Init_Sync(self._GetSRCData, self._GetSRCData, None, pointer(c_int(0)), None)
+        self._shared.ngSpice_Init_Sync(self._GetSRCData, self._GetSRCData, None, pointer(self._lib_id), self)
 
     def _clear_circuits(self):
         ng_out = self._ng_out
@@ -446,9 +501,7 @@ class NgSpice:
             self.command('destroy all')
             for _ in range(10000):
                 self.command('remcirc')
-                msgs = []
-                while self._msg_queue.qsize():
-                    msgs.append(self._msg_queue.get())
+                msgs = self._drain_messages()
                 if any('no circuit loaded' in m for m in msgs):
                     break
         finally:
@@ -457,11 +510,19 @@ class NgSpice:
     def __detach(self):
         if getattr(self, '_shared', None) is not None:
             try:
+                if self._bg_active or self._shared.ngSpice_running():
+                    deadline = time.monotonic() + 5.0
+                    while (self._bg_active or self._shared.ngSpice_running()) and time.monotonic() < deadline:
+                        if self._shared.ngSpice_running():
+                            self.command('bg_halt')
+                        time.sleep(0.01)
+                self._bg_active = False
                 self._clear_circuits()
                 self.command('quit')
             finally:
                 handle = self._shared._handle
                 self._shared = None
+                NgSpice._active_instances = max(0, NgSpice._active_instances - 1)
                 if dlclose is not None:
                     dlclose(handle)
         if getattr(self, '_dll_dir', None) is not None:
@@ -500,13 +561,16 @@ class NgSpice:
     @staticmethod
     @_BGThreadRunningType
     def _BGThreadRunning(is_running, lib_id, self):
+        self._bg_active = not bool(is_running)
         return self._thread_callback(is_running, lib_id)
 
     # Same function for voltages and currents (just use different identifiers to tell them apart!)
     @staticmethod
     @_GetSRCDataType
     def _GetSRCData(return_value, actual_time, node_name, lib_id, self):
-        node_name = node_name.decode(_encoding)
+        if not node_name:
+            return 1
+        node_name = node_name.decode(_encoding, errors='replace').lower()
         if node_name in self._external_sources:
             return_value[0] = self._external_sources[node_name](actual_time)
             return 0
@@ -519,8 +583,10 @@ class NgSpice:
     @staticmethod
     @_SendCharType
     def _SendChar(p_output, lib_id, self):
-        msg = p_output.decode(_encoding)
-        self._msg_queue.put(msg)
+        if not p_output:
+            return 0
+        msg = p_output.decode(_encoding, errors='replace')
+        self._msg_queue.append(msg)
         if self._ng_out is not None:
             self._ng_out.write(msg)
             self._ng_out.write('\n')
