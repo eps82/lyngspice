@@ -439,9 +439,25 @@ class NgSpice:
                                   self)
         self._shared.ngSpice_Init_Sync(self._GetSRCData, self._GetSRCData, None, pointer(c_int(0)), None)
 
+    def _clear_circuits(self):
+        ng_out = self._ng_out
+        self._ng_out = None
+        try:
+            self.command('destroy all')
+            for _ in range(10000):
+                self.command('remcirc')
+                msgs = []
+                while self._msg_queue.qsize():
+                    msgs.append(self._msg_queue.get())
+                if any('no circuit loaded' in m for m in msgs):
+                    break
+        finally:
+            self._ng_out = ng_out
+
     def __detach(self):
         if getattr(self, '_shared', None) is not None:
             try:
+                self._clear_circuits()
                 self.command('quit')
             finally:
                 handle = self._shared._handle

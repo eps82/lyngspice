@@ -5,7 +5,8 @@ The resulting circuit is a non-inverting amplifier with a low-pass capacitor
 
 This function is called Nmc times to perform an AC analysis and obtain its gain versus frequency for random
 values of r1, r2 and c2 around the central values R1, R2 and C2, introducing small variations with a standard
-deviation of 5%. After every 10 simulations the library is reset with ng.reset() to avoid memory leaks.
+deviation of 5%. After each simulation, the plot and circuit are cleared with ``destroy all`` and ``remcirc``
+so ngspice does not accumulate plots or circuits in memory and each run stores its result in ``ac1``.
 
 All transfer functions are plotted together on the first figure, with the random distribution of the DC gain
 represented as a histogram on the second figure.
@@ -44,11 +45,6 @@ C2 = 1e-12 # 1pF
 
 ng = NgSpice()
 
-
-data,_ = ng.run(netlist_non_inverting_lowpass(r2=R2, r1=R1, c2=C2))
-ac = data.ac1
-freq = ac['frequency']
-
 plt.figure()
 Gdc = np.zeros(Nmc)
 for n in range(Nmc):
@@ -56,17 +52,18 @@ for n in range(Nmc):
     
     data,_ = ng.run(netlist_non_inverting_lowpass(r2=R2*r2_tol, r1=R1*r1_tol, c2=C2*c2_tol))
     
-    
     ac = data.ac1
     freq = ac['frequency']
     gain = dB(ac['out'])
     Gdc[n] = gain[0]
-    plt.semilogx(freq, gain, 'r-', linewidth=0.5)
+    plt.semilogx(freq, gain, 'r-', linewidth=2, alpha=0.1)
+
+    # Clear plot and circuit so the next run reuses ac1 and memory does not grow
+    ng.command('destroy all')
+    ng.command('remcirc')
     
     if not n%10:
         print(f'{100*n/Nmc:f}%')
-        # Flush memory every now and then to prevent leaks
-        ng.reset()
   
 plt.xticks([1e3, 1e4, 1e5, 1e6, 1e7], ['1k', '10k', '100k', '1M', '10M'])
 plt.title('AC gain across %d samples' % Nmc)
