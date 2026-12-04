@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "lyngspice"
-version = "0.2.1"
+version = "0.3"
 description = "A minimalistic Python wrapper for the ngspice shared library"
 readme = "README.md"
 license = { file = "LICENSE" }

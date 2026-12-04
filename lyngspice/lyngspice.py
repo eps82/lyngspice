@@ -47,8 +47,9 @@ are in general outdated, so it is recommended to download the source, uncompress
 make
 sudo make install
 
-lyngspice will look for the corresponding file on any of the default paths defined in _LIB_PATHS. Edit
-this variable if needed.
+lyngspice will look for the ngspice shared library via an explicit `lib_path` argument, the
+`NGSPICE_LIB` environment variable, `ctypes.util.find_library('ngspice')`, or the default paths
+in `_LIB_PATHS`.
 
 Basic usage:
   
@@ -61,13 +62,13 @@ Results are returned as simple dictionaries. See the examples for extra tips.
 @author: Ernesto Pérez Serna
 """
 
+import os
 import platform
-import os.path
 import warnings
 import numpy as np
 from queue import Queue
 from ctypes import c_char_p, c_void_p, c_int, c_short, c_double, c_bool, Structure
-from ctypes import cast, pointer, POINTER, CFUNCTYPE, py_object
+from ctypes import cast, pointer, POINTER, CFUNCTYPE, py_object, util
 try:
     from ctypes import windll as dll
     from _ctypes import FreeLibrary as dlclose
@@ -79,7 +80,6 @@ _LIB_PATHS = {
     'Linux'   :   ['libngspice.so', '/usr/local/lib/libngspice.so'],
     'Windows' :   ['C:\\Program Files\\Spice\\bin_dll\\ngspice.dll',
                    'C:\\Program Files\\Spice64\\bin_dll\\ngspice.dll',
-                   'C:\\Users\\epese\\Documents\\gemini\\ngspice\\ngspice-47_dll_64\\Spice64_dll\\dll-vs\\ngspice.dll',                   
                    'ngspice.dll'],
     'FreeBSD' :   ['/usr/local/lib/libngspice.so']
     }
@@ -202,7 +202,7 @@ class Dataset(dict):
 
 class NgSpice:
 
-    def __init__(self, output=None):
+    def __init__(self, output=None, lib_path=None):
         self._ng_out = output
         self._external_sources = {}
         self._thread_callback = lambda is_running, lib_id: 0
@@ -220,14 +220,35 @@ class NgSpice:
         except KeyError as exc:
             raise OSError(f"Unknown operating system: {self.running_os}") from exc
 
-        try:
-            self.lib_path = list(filter(os.path.isfile, _LIB_PATHS[self.running_os]))[0]
-        except IndexError as exc:
-            raise FileNotFoundError(
-                f"No ngspice shared library found in any of the default locations: {_LIB_PATHS[self.running_os]}"
-            ) from exc
+        self.lib_path = self._resolve_lib_path(lib_path)
 
         self.__attach()
+
+    def _resolve_lib_path(self, lib_path=None):
+        """Resolve the ngspice shared library path from argument, env var, system search, or defaults."""
+        if lib_path is not None:
+            if not os.path.isfile(lib_path):
+                raise FileNotFoundError(f"ngspice shared library not found at '{lib_path}'")
+            return lib_path
+
+        env_path = os.environ.get('NGSPICE_LIB')
+        if env_path:
+            if not os.path.isfile(env_path):
+                raise FileNotFoundError(f"ngspice shared library from NGSPICE_LIB not found at '{env_path}'")
+            return env_path
+
+        found = util.find_library('ngspice')
+        if found:
+            return found
+
+        for candidate in _LIB_PATHS[self.running_os]:
+            if os.path.isfile(candidate):
+                return candidate
+
+        raise FileNotFoundError(
+            "No ngspice shared library found. Pass lib_path=..., set NGSPICE_LIB, "
+            f"add it to PATH/LD_LIBRARY_PATH, or place it in: {_LIB_PATHS[self.running_os]}"
+        )
 
     def command(self, command):
         self._msg_queue_flush()
@@ -367,9 +388,11 @@ class NgSpice:
         return data, units
 
     def __attach(self):
-        lib_path = os.path.abspath(self.lib_path)
-        if hasattr(os, 'add_dll_directory'):
-            self._dll_dir = os.add_dll_directory(os.path.dirname(lib_path))
+        lib_path = self.lib_path
+        if os.path.isfile(lib_path):
+            lib_path = os.path.abspath(lib_path)
+            if hasattr(os, 'add_dll_directory'):
+                self._dll_dir = os.add_dll_directory(os.path.dirname(lib_path))
         self._shared = self.__lib_loader(lib_path)
 
         self._shared.ngSpice_Init.argtypes = [
