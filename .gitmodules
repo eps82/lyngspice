@@ -1,0 +1,3 @@
+[submodule "ngspice"]
+	path = ngspice
+	url = https://github.com/ngspice/ngspice.git

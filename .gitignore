@@ -102,3 +102,8 @@ ENV/
 
 
 dac_netlist.cir
+
+# Local Windows build dependencies for ngspice submodule
+flex-bison/
+libsndfile/
+libsamplerate/

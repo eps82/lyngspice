@@ -1,6 +1,6 @@
 # ##################################################################################################
 #
-#          lyngspice v0.3 - A simple single-module wrapper for ngspice
+#          lyngspice - A simple single-module wrapper for ngspice
 #
 # Copyright (c) 2017-2026 Ernesto Pérez Serna
 # 
@@ -33,23 +33,60 @@ data types or methods.
 Many other libraries of this kind exist under different names: PySpice, ngspicepy, ngspyce... My only
 reason for writing my own was none of those addressed my needs, either lacking functionality or limiting
 it with high level structures. Nonetheless, some ctypes definitions of this version have been taken from 
-pyngspice (https://github.com/turboaffe/pyngspice), with some ideas from cffi-based PySpice 
+a now defunct GitHub repository called pyngspice (https://github.com/turboaffe/pyngspice), with some ideas from cffi-based PySpice 
 (https://pypi.python.org/pypi/PySpice), whose authors I thank.
 
-This version has been tested on Linux and Windows with ngspice 27, which can be downloaded here:
-    
-http://ngspice.sourceforge.net/
+This version has been tested on Linux and Windows with ngspice 47:
 
-ngspice's DLL for Windows is distributed from their website. Although there are packages for Linux they
-are in general outdated, so it is recommended to download the source, uncompress it and build it with
-  
-./configure --with-ngshared
-make
-sudo make install
+https://ngspice.sourceforge.io/
 
-lyngspice will look for the ngspice shared library via an explicit `lib_path` argument, the
-`NGSPICE_LIB` environment variable, `ctypes.util.find_library('ngspice')`, or the default paths
-in `_LIB_PATHS`.
+Building ngspice as a shared library
+------------------------------------
+ngspice is included in this repository as a git submodule (`ngspice/`), so you can pull upstream
+updates and rebuild the shared library locally without relying on external installations:
+
+  git submodule update --init
+  # Later, to pull upstream ngspice updates:
+  git submodule update --remote ngspice
+
+Linux (64-bit, autotools):
+  Install build tools: gcc, make, bison, flex, autoconf, automake, libtool (no X11 or readline
+  development headers are needed for the shared library; libsndfile/libsamplerate/libfftw3 dev
+  packages are optional). From the repository root:
+
+    cd ngspice
+    ./autogen.sh
+    mkdir -p releasesh && cd releasesh
+    ../configure --with-ngshared --enable-cider --disable-debug CFLAGS="-m64 -O2" LDFLAGS="-m64 -s"
+    make -j$(nproc)
+
+  This produces `ngspice/releasesh/src/.libs/libngspice.so`, which lyngspice detects automatically
+  without requiring `sudo make install`. (You can still run `sudo make install` or
+  `./compile_linux_shared.sh` to install system-wide.)
+
+Windows (64-bit, Visual Studio / MSBuild):
+  Install Visual Studio 2022 or newer with the "Desktop development with C++" workload, then run
+  the helper script from the repository root:
+
+    powershell -ExecutionPolicy Bypass -File .\build_ngspice_win.ps1
+
+  The script automatically downloads any missing build dependencies (`win_flex_bison`, `libsndfile`,
+  `libsamplerate`), detects Visual Studio's MSBuild and C++ platform toolset, compiles
+  `ngspice\\visualc\\sharedspice.sln` (`Release|x64` by default; pass `-Configuration ReleaseOMP`
+  or `-Rebuild` as needed), and copies `sndfile.dll` and `samplerate.dll` next to the resulting
+  `ngspice.dll`.
+
+  Alternatively, on Windows you can build with MSYS2/MinGW-w64 using `ngspice/compile_min_shared.sh`
+  or download the prebuilt Windows DLL from the ngspice website.
+
+Library lookup order
+--------------------
+lyngspice resolves the ngspice shared library in the following order:
+  1. Explicit `lib_path` argument passed to `NgSpice(lib_path=...)`
+  2. Locally compiled shared library inside the `ngspice/` submodule
+  3. `NGSPICE_LIB` environment variable
+  4. `ctypes.util.find_library('ngspice')`
+  5. Default OS paths in `_LIB_PATHS`
 
 Basic usage:
   
@@ -78,6 +115,27 @@ except ImportError:
         from _ctypes import dlclose
     except ImportError:
         dlclose = None
+
+_REPO_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+_LOCAL_LIB_PATHS = {
+    'Linux'   :   [os.path.join('ngspice', 'releasesh', 'src', '.libs', 'libngspice.so'),
+                   os.path.join('ngspice', 'release', 'src', '.libs', 'libngspice.so'),
+                   os.path.join('ngspice', 'debugsh', 'src', '.libs', 'libngspice.so'),
+                   os.path.join('ngspice', 'src', '.libs', 'libngspice.so')],
+    'Windows' :   [os.path.join('ngspice', 'visualc', 'sharedspice', 'ReleaseOMP.x64', 'ngspice.dll'),
+                   os.path.join('ngspice', 'visualc', 'sharedspice', 'Release.x64', 'ngspice.dll'),
+                   os.path.join('ngspice', 'visualc', 'sharedspice', 'ReleaseOMP-fftw.x64', 'ngspice.dll'),
+                   os.path.join('ngspice', 'visualc', 'sharedspice', 'Debug.x64', 'ngspice.dll'),
+                   os.path.join('ngspice', 'release-sh', 'src', '.libs', 'libngspice-0.dll'),
+                   os.path.join('ngspice', 'release-sh', 'src', '.libs', 'ngspice.dll')],
+    'Darwin'  :   [os.path.join('ngspice', 'releasesh', 'src', '.libs', 'libngspice.dylib'),
+                   os.path.join('ngspice', 'release', 'src', '.libs', 'libngspice.dylib'),
+                   os.path.join('ngspice', 'src', '.libs', 'libngspice.dylib')],
+    'FreeBSD' :   [os.path.join('ngspice', 'releasesh', 'src', '.libs', 'libngspice.so'),
+                   os.path.join('ngspice', 'release', 'src', '.libs', 'libngspice.so'),
+                   os.path.join('ngspice', 'src', '.libs', 'libngspice.so')]
+    }
 
 _LIB_PATHS = {
     'Linux'   :   ['libngspice.so', '/usr/local/lib/libngspice.so'],
@@ -238,11 +296,19 @@ class NgSpice:
             raise RuntimeError("NgSpice instance is closed")
 
     def _resolve_lib_path(self, lib_path=None):
-        """Resolve the ngspice shared library path from argument, env var, system search, or defaults."""
+        """Resolve the ngspice shared library path: explicit argument, local submodule build, env var, system search, or defaults."""
         if lib_path is not None:
             if not os.path.isfile(lib_path):
                 raise FileNotFoundError(f"ngspice shared library not found at '{lib_path}'")
             return lib_path
+
+        local_candidates = [
+            os.path.join(_REPO_DIR, rel_path)
+            for rel_path in _LOCAL_LIB_PATHS.get(self.running_os, [])
+        ]
+        for candidate in local_candidates:
+            if os.path.isfile(candidate):
+                return candidate
 
         env_path = os.environ.get('NGSPICE_LIB')
         if env_path:
@@ -260,8 +326,8 @@ class NgSpice:
                 return candidate
 
         raise FileNotFoundError(
-            "No ngspice shared library found. Pass lib_path=..., set NGSPICE_LIB, "
-            f"add it to PATH/LD_LIBRARY_PATH, or place it in: {candidates}"
+            "No ngspice shared library found. Build the ngspice submodule locally, pass lib_path=..., "
+            f"set NGSPICE_LIB, add it to PATH/LD_LIBRARY_PATH, or place it in: {candidates}"
         )
 
     def command(self, command):
