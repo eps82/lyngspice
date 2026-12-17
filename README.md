@@ -27,7 +27,7 @@ https://ngspice.sourceforge.io/
 ngspice is included in this repository as a git submodule (`ngspice/`), so you can pull upstream
 updates and rebuild the shared library locally without relying on external installations:
 
-```
+```bash
 git submodule update --init
 # Later, to pull upstream ngspice updates:
 git submodule update --remote ngspice
@@ -69,7 +69,25 @@ lyngspice resolves the ngspice shared library in the following order:
 4. `ctypes.util.find_library('ngspice')`
 5. Default OS paths in `_LIB_PATHS`
 
-Basic usage:
+## Python package installation
+
+`lyngspice` requires Python 3.8+ and `numpy` (defined in `pyproject.toml`). From the repository root, install it in **editable mode** (recommended when using the locally compiled `ngspice/` submodule):
+
+```bash
+pip install -e .
+```
+
+To also install `matplotlib` for running the scripts in `examples/`:
+
+```bash
+pip install -e ".[examples]"
+```
+
+An editable install links your Python environment directly to this repository instead of copying the files into `site-packages`, creating a local `lyngspice.egg-info/` directory that stores package metadata for `pip`/`setuptools` (this directory is git-ignored). Keeping the package linked to the repository ensures `lyngspice` automatically finds the shared library compiled inside `ngspice/` and immediately picks up any source or submodule updates.
+
+If you prefer a standard (non-editable) install (`pip install .`), only the `lyngspice` Python module is copied into `site-packages`—in that case, supply the ngspice shared library via `lib_path=...`, the `NGSPICE_LIB` environment variable, or a system-wide installation.
+
+## Basic usage:
 
 ```python  
 from lyngspice import NgSpice
